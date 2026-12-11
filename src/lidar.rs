@@ -110,6 +110,11 @@ pub struct StreamStats {
     /// Packets whose `udp_cnt` did not follow the previous one: packets were
     /// lost on the wire or in the socket buffer.
     pub seq_gaps: AtomicU64,
+    /// Packets after a pause in the stream (100 ms or more: the lidar
+    /// stopped sampling and started again) whose `udp_cnt` did not follow:
+    /// not in `seq_gaps`. A Mid-360 skips one there, the one it counted
+    /// as it went to standby and didn't send.
+    pub skips_across_pauses: AtomicU64,
     /// Packets decoded but discarded because the consumer fell behind.
     pub dropped: AtomicU64,
 }
@@ -413,6 +418,43 @@ fn bind_data_socket(addr: SocketAddrV4, recv_buffer_bytes: usize) -> anyhow::Res
     Ok(socket)
 }
 
+/// Whether a stream's packets follow on, by their `udp_cnt` (each socket
+/// carries one stream).
+#[derive(Default)]
+struct SeqTracker {
+    /// The last packet's (frame_cnt, udp_cnt, host_ns).
+    last: Option<(u8, u16, u64)>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Seq {
+    Follows,
+    /// Packets lost while the stream ran.
+    Gap,
+    /// The count skipped while the stream paused (see
+    /// [`StreamStats::skips_across_pauses`]).
+    SkipAcrossPause,
+}
+
+/// A pause between packets this long is the stream stopping and starting
+/// again, not it running on: packets come every 0.5 ms (points) to 20 ms
+/// (IMU at 50 Hz).
+const PAUSE_NS: u64 = 100_000_000;
+
+impl SeqTracker {
+    fn next(&mut self, frame: u8, udp: u16, host_ns: u64) -> Seq {
+        let seq = match self.last {
+            None => Seq::Follows,
+            // udp_cnt counts packets; it may also restart at 0 when a new frame starts.
+            Some((f, u, _)) if udp == u.wrapping_add(1) || (frame != f && udp == 0) => Seq::Follows,
+            Some((_, _, t)) if host_ns.saturating_sub(t) >= PAUSE_NS => Seq::SkipAcrossPause,
+            Some(_) => Seq::Gap,
+        };
+        self.last = Some((frame, udp, host_ns));
+        seq
+    }
+}
+
 struct RecvContext {
     socket: UdpSocket,
     clock: RxClock,
@@ -432,7 +474,7 @@ impl RecvContext {
         };
         let mut recorder = self.recorder.clone();
         let mut buf = vec![0u8; 65536];
-        let mut last_cnt: Option<(u8, u16)> = None;
+        let mut seq = SeqTracker::default();
         while self.running.load(Relaxed) {
             let (len, from, host_ns) = match rx_time::recv(&self.socket, &mut buf) {
                 Ok(r) => r,
@@ -474,19 +516,44 @@ impl RecvContext {
             };
             stats.packets.fetch_add(1, Relaxed);
             stats.points.fetch_add(header.dot_num as u64, Relaxed);
-            // udp_cnt counts packets; it may also restart at 0 when a new frame starts.
-            let cnt = (header.frame_cnt, header.udp_cnt);
-            if let Some((frame, udp)) = last_cnt {
-                let follows = cnt.1 == udp.wrapping_add(1) || (cnt.0 != frame && cnt.1 == 0);
-                if !follows {
+            match seq.next(header.frame_cnt, header.udp_cnt, host_ns) {
+                Seq::Follows => {}
+                Seq::Gap => {
                     stats.seq_gaps.fetch_add(1, Relaxed);
                 }
+                Seq::SkipAcrossPause => {
+                    stats.skips_across_pauses.fetch_add(1, Relaxed);
+                }
             }
-            last_cnt = Some(cnt);
 
             if !self.tx.send(packet, host_ns, self.clock) {
                 stats.dropped.fetch_add(1, Relaxed);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_skip_across_a_pause_is_not_a_gap_but_a_lost_packet_is() {
+        const MS: u64 = 1_000_000;
+        let mut s = SeqTracker::default();
+        // Sampling: packets every 0.5 ms, counting up and wrapping.
+        assert_eq!(s.next(0, 65_534, 0), Seq::Follows);
+        assert_eq!(s.next(0, 65_535, MS / 2), Seq::Follows);
+        assert_eq!(s.next(0, 0, MS), Seq::Follows);
+        // One lost while it runs.
+        assert_eq!(s.next(0, 2, 2 * MS), Seq::Gap);
+        // Stopped, then sampling again 14 s later, one count skipped (as a
+        // Mid-360 does, measured): not a loss.
+        assert_eq!(s.next(0, 4, 14_000 * MS), Seq::SkipAcrossPause);
+        assert_eq!(s.next(0, 5, 14_000 * MS + MS / 2), Seq::Follows);
+        // Following on after a pause is just following.
+        assert_eq!(s.next(0, 6, 15_000 * MS), Seq::Follows);
+        // A new frame starting at 0 follows.
+        assert_eq!(s.next(1, 0, 15_000 * MS + MS / 2), Seq::Follows);
     }
 }
